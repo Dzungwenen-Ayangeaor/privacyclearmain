@@ -1,4 +1,4 @@
-export const GRADE_COLORS = { A: "#1a9f5a", B: "#6aa84f", C: "#e0a100", D: "#e07b00", F: "#d03b3b" };
+export const GRADE_COLORS = { A: "#3F7D4F", B: "#7A9A4A", C: "#C09A3A", D: "#C77B3A", F: "#B4493A" };
 
 export function Grade({ grade, size = 56 }) {
   return (
