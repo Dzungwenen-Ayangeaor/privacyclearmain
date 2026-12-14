@@ -1,7 +1,9 @@
 import hashlib
 import time
 from collections import defaultdict, deque
+from datetime import timedelta
 from urllib.parse import urlparse
+from sqlalchemy import Date, cast, func, select
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -59,13 +61,26 @@ def register(body: schemas.RegisterIn, request: Request, db: Session = Depends(g
     db.commit()
     return schemas.TokenOut(access_token=create_token(user.id))
 
-
 @app.post("/auth/login", response_model=schemas.TokenOut)
 def login(body: schemas.LoginIn, request: Request, db: Session = Depends(get_db)):
     rate_limit(request, limit=10)
-    user = db.scalar(select(models.User).where(models.User.email == body.email.lower()))
+    email = body.email.lower()
+    user = db.scalar(select(models.User).where(models.User.email == email))
+    ip = request.client.host if request.client else None
+    ua = (request.headers.get("user-agent") or "")[:300]
+
     if not user or not verify_password(body.password, user.password_hash):
+        if user:  # log failed attempts only for real accounts
+            db.add(models.LoginEvent(user_id=user.id, email=email, ip_address=ip,
+                                     user_agent=ua, success=False))
+            db.commit()
         raise HTTPException(401, "Invalid email or password")
+
+    user.last_login_at = models.utcnow()
+    user.login_count = (user.login_count or 0) + 1
+    db.add(models.LoginEvent(user_id=user.id, email=email, ip_address=ip,
+                             user_agent=ua, success=True))
+    db.commit()
     return schemas.TokenOut(access_token=create_token(user.id))
 
 
@@ -208,3 +223,47 @@ def delete_article(article_id: int, db: Session = Depends(get_db),
         raise HTTPException(404, "Not found")
     db.delete(row)
     db.commit()
+                     # ---------------- Admin dashboard stats ----------------
+@app.get("/admin/stats")
+def admin_stats(db: Session = Depends(get_db), _: models.User = Depends(admin_user)):
+    now = models.utcnow()
+
+    def signups_since(days: int) -> int:
+        return db.scalar(select(func.count(models.User.id))
+                         .where(models.User.created_at >= now - timedelta(days=days)))
+
+    by_day = db.execute(
+        select(cast(models.User.created_at, Date).label("day"), func.count(models.User.id))
+        .where(models.User.created_at >= now - timedelta(days=30))
+        .group_by("day").order_by("day")
+    ).all()
+
+    return {
+        "total_users": db.scalar(select(func.count(models.User.id))),
+        "signups_24h": signups_since(1),
+        "signups_7d": signups_since(7),
+        "signups_30d": signups_since(30),
+        "logins_24h": db.scalar(select(func.count(models.LoginEvent.id)).where(
+            models.LoginEvent.success.is_(True),
+            models.LoginEvent.created_at >= now - timedelta(days=1))),
+        "signups_by_day": [{"day": str(d), "count": c} for d, c in by_day],
+    }
+
+
+@app.get("/admin/users")
+def admin_users(skip: int = 0, limit: int = 50, db: Session = Depends(get_db),
+                _: models.User = Depends(admin_user)):
+    rows = db.scalars(select(models.User).order_by(models.User.id.desc())
+                      .offset(max(skip, 0)).limit(min(limit, 200))).all()
+    return [{"id": u.id, "email": u.email, "created_at": u.created_at,
+             "last_login_at": u.last_login_at, "login_count": u.login_count,
+             "is_admin": u.is_admin} for u in rows]
+
+
+@app.get("/admin/logins")
+def admin_logins(limit: int = 100, db: Session = Depends(get_db),
+                 _: models.User = Depends(admin_user)):
+    rows = db.scalars(select(models.LoginEvent).order_by(models.LoginEvent.id.desc())
+                      .limit(min(limit, 500))).all()
+    return [{"email": e.email, "ip_address": e.ip_address, "user_agent": e.user_agent,
+             "success": e.success, "created_at": e.created_at} for e in rows]
